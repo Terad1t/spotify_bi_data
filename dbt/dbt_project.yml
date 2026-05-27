@@ -1,0 +1,22 @@
+name: spotify_data_engineering
+version: 1.0.0
+config-version: 2
+profile: spotify_data_engineering
+model-paths: ["models"]
+seed-paths: ["seeds"]
+snapshot-paths: ["snapshots"]
+test-paths: ["tests"]
+analysis-paths: ["analysis"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages"]
+models:
+  spotify_data_engineering:
+    staging:
+      +materialized: view
+      +schema: staging
+    marts:
+      +materialized: table
+      +schema: warehouse
+seeds:
+  spotify_data_engineering:
+    +schema: staging

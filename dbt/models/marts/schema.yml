@@ -1,0 +1,35 @@
+version: 2
+
+models:
+  - name: dim_artists
+    columns:
+      - name: artist_id
+        tests:
+          - unique
+          - not_null
+      - name: artist_name
+        tests:
+          - not_null
+  - name: dim_tracks
+    columns:
+      - name: track_id
+        tests:
+          - unique
+          - not_null
+  - name: dim_albums
+    columns:
+      - name: album_id
+        tests:
+          - unique
+          - not_null
+  - name: dim_time
+    columns:
+      - name: date_key
+        tests:
+          - unique
+          - not_null
+  - name: fact_track_metrics
+    columns:
+      - name: track_id
+        tests:
+          - not_null

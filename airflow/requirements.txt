@@ -1,0 +1,9 @@
+apache-airflow-providers-postgres==5.11.0
+apache-airflow-providers-dbt-cloud==4.4.0
+dbt-postgres==1.8.2
+pandas==2.2.3
+sqlalchemy==2.0.36
+psycopg2-binary==2.9.10
+spotipy==2.24.0
+python-dotenv==1.0.1
+tenacity==9.0.0

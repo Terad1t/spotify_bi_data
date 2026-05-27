@@ -1,0 +1,27 @@
+version: 2
+
+sources:
+  - name: spotify_staging
+    database: "{{ target.database }}"
+    schema: staging
+    tables:
+      - name: stg_tracks
+        columns:
+          - name: track_id
+            tests:
+              - not_null
+      - name: stg_artists
+        columns:
+          - name: artist_id
+            tests:
+              - not_null
+      - name: stg_albums
+        columns:
+          - name: album_id
+            tests:
+              - not_null
+      - name: stg_audio_features
+        columns:
+          - name: id
+            tests:
+              - not_null
