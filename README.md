@@ -5,6 +5,15 @@ Projeto end-to-end de Engenharia de Dados e BI para consumir dados do Spotify, t
 ## Objetivo
 Analisar músicas, artistas, álbuns, gêneros, danceability, energy, valence, BPM/tempo, tendências musicais e correlação entre atributos de áudio e popularidade.
 
+## Onde os dados entram
+Os dados entram pela Spotify API. O ponto de ingestao principal esta em [app/extract/spotify_extractor.py](app/extract/spotify_extractor.py), chamado pela DAG [airflow/dags/extract_spotify_data.py](airflow/dags/extract_spotify_data.py) e tambem pelo CLI em [app/main.py](app/main.py).
+
+O fluxo fica assim:
+- Extração grava o bruto em `data/raw`
+- Transformação gera o payload curado em `data/processed`
+- Carga escreve as tabelas `staging` e `warehouse` no PostgreSQL
+- dbt le os dados de `staging` e publica as camadas analiticas
+
 ## Stack
 - Python 3.12+
 - PostgreSQL
@@ -24,10 +33,22 @@ flowchart LR
     B --> C[Raw JSON/CSV]
     C --> D[Python ETL]
     D --> E[PostgreSQL Staging]
-    E --> F[dbt Staging Models]
+    E --> F[dbt Sources + Staging Models]
     F --> G[Warehouse Dimensionado]
     G --> H[Power BI / Metabase]
 ```
+
+## Orquestracao
+- [airflow/dags/extract_spotify_data.py](airflow/dags/extract_spotify_data.py): extrai playlists, tracks, artistas, albuns e audio features da Spotify API.
+- [airflow/dags/transform_spotify_data.py](airflow/dags/transform_spotify_data.py): transforma o payload bruto em dados curados.
+- [airflow/dags/load_data_warehouse.py](airflow/dags/load_data_warehouse.py): carrega `staging` e `warehouse` no PostgreSQL.
+- [airflow/dags/run_dbt_models.py](airflow/dags/run_dbt_models.py): executa `dbt run`, `dbt test` e `dbt docs generate` apos a carga.
+
+Horario padrao dos DAGs:
+- `02:00` - extract
+- `02:30` - transform
+- `03:00` - load
+- `03:30` - dbt
 
 ## Estrutura do projeto
 - `airflow/`: DAGs, logs e dependências do Airflow.
@@ -40,10 +61,27 @@ flowchart LR
 
 ## Como executar
 1. Copie `.env.example` para `.env` e preencha `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET` e `SPOTIFY_REDIRECT_URI`.
-2. Suba os serviços com `docker compose up -d --build`.
-3. Inicialize o Airflow com o serviço `airflow-init`.
-4. Rode o app com `docker compose run --rm app python -m app.main run-all`.
-5. Execute dbt com `docker compose run --rm dbt dbt run --profiles-dir /usr/app/dbt`.
+2. Suba um PostgreSQL local e crie os bancos `airflow` e `spotify_dw`.
+3. Aplique os scripts de schema em `sql/001_create_schemas.sql` e `sql/002_create_warehouse_tables.sql` no banco `spotify_dw`.
+4. Suba a stack com `docker compose up -d --build`.
+5. Abra o Airflow em `http://localhost:8080` com `admin / admin`.
+6. Para executar tudo localmente sem depender do schedule, use `docker compose run --rm app python -m app.main run-all`.
+7. Para rodar por etapas, use `extract`, `transform`, `load` e depois `dbt`.
+8. Se preferir o Airflow, dispare os DAGs na ordem de dependencias: `extract_spotify_data` -> `transform_spotify_data` -> `load_data_warehouse` -> `run_dbt_models`.
+
+Comandos uteis:
+- `docker compose run --rm app python -m app.main extract`
+- `docker compose run --rm app python -m app.main transform`
+- `docker compose run --rm app python -m app.main load`
+- `docker compose run --rm dbt dbt run --profiles-dir /usr/app/dbt`
+- `docker compose run --rm dbt dbt test --profiles-dir /usr/app/dbt`
+- `docker compose run --rm dbt dbt docs generate --profiles-dir /usr/app/dbt`
+
+Observacao:
+- Dentro dos containers, o projeto aponta para `host.docker.internal`.
+- Se voce rodar a aplicacao fora do Docker, use `localhost` no `.env`.
+- Nao use `http://127.0.0.1:8080/callback` para o Spotify, porque a porta 8080 e do Airflow.
+- Para o callback do Spotify, use `http://127.0.0.1:8888/callback`.
 
 ## Variáveis de ambiente
 - `SPOTIFY_CLIENT_ID`

@@ -12,6 +12,7 @@ from sqlalchemy import text
 
 from app.config.settings import Settings
 from app.database.postgres import build_engine, initialize_schemas
+from app.transform.cleaning import coerce_numeric_columns
 from app.utils.io import load_json
 
 
@@ -37,13 +38,20 @@ class DataWarehouseLoader:
             raise FileNotFoundError("No processed Spotify payload was found in the processed data directory.")
         return load_json(candidates[0])
 
-    def _write_frame(self, frame: pd.DataFrame, schema: str, table_name: str, if_exists: str = "replace") -> None:
-        if frame.empty:
-            return
+    def _write_frame(self, frame: pd.DataFrame, schema: str, table_name: str) -> None:
         engine = build_engine(self.settings)
         try:
             initialize_schemas(engine)
-            self._prepare_frame(frame).to_sql(table_name, con=engine, schema=schema, if_exists=if_exists, index=False, method="multi")
+            with engine.begin() as connection:
+                connection.execute(text(f"DELETE FROM {schema}.{table_name}"))
+                if not frame.empty:
+                    self._prepare_frame(frame).to_sql(
+                        table_name,
+                        con=connection,
+                        schema=schema,
+                        if_exists="append",
+                        index=False,
+                    )
         finally:
             engine.dispose()
 
@@ -55,7 +63,7 @@ class DataWarehouseLoader:
             initialize_schemas(engine)
             with engine.begin() as connection:
                 connection.execute(text(f"DELETE FROM {schema}.{table_name}"))
-                self._prepare_frame(frame).to_sql(table_name, con=connection, schema=schema, if_exists="append", index=False, method="multi")
+                self._prepare_frame(frame).to_sql(table_name, con=connection, schema=schema, if_exists="append", index=False)
         finally:
             engine.dispose()
 
@@ -67,13 +75,54 @@ class DataWarehouseLoader:
         albums = pd.DataFrame(payload.get("albums", []))
         audio_features = pd.DataFrame(payload.get("audio_features", []))
 
-        self._write_frame(tracks, "staging", "stg_tracks")
+        tracks = coerce_numeric_columns(tracks, ["track_popularity", "track_duration_ms", "album_total_tracks", "release_year"], integer=True)
+        artists = coerce_numeric_columns(artists, ["artist_popularity", "artist_followers"], integer=True)
+        albums = coerce_numeric_columns(albums, ["album_total_tracks", "album_popularity"], integer=True)
+        audio_features = coerce_numeric_columns(audio_features, ["key", "mode", "time_signature"], integer=True)
+
+        staging_track_columns = [
+            "playlist_id",
+            "track_id",
+            "track_name",
+            "track_popularity",
+            "track_duration_ms",
+            "track_explicit",
+            "track_preview_url",
+            "track_external_url",
+            "album_id",
+            "album_name",
+            "album_release_date",
+            "album_total_tracks",
+            "artist_ids",
+            "artist_names",
+            "added_at",
+        ]
+        staging_tracks = tracks[[column for column in staging_track_columns if column in tracks.columns]].copy()
+
+        self._write_frame(staging_tracks, "staging", "stg_tracks")
         self._write_frame(artists, "staging", "stg_artists")
         self._write_frame(albums, "staging", "stg_albums")
         self._write_frame(audio_features, "staging", "stg_audio_features")
 
         if not tracks.empty:
-            dim_tracks = tracks.drop_duplicates(subset=[col for col in ["track_id"] if col in tracks.columns]).copy()
+            dim_tracks_columns = [
+                "track_id",
+                "playlist_id",
+                "track_name",
+                "track_popularity",
+                "track_duration_ms",
+                "track_explicit",
+                "track_preview_url",
+                "track_external_url",
+                "album_id",
+                "album_name",
+                "album_release_date",
+                "album_total_tracks",
+                "artist_ids",
+                "artist_names",
+                "added_at",
+            ]
+            dim_tracks = tracks[[column for column in dim_tracks_columns if column in tracks.columns]].drop_duplicates(subset=[col for col in ["track_id"] if col in tracks.columns]).copy()
             if "artist_names" in dim_tracks.columns:
                 dim_tracks["primary_artist_name"] = dim_tracks["artist_names"].apply(lambda value: value[0] if isinstance(value, list) and value else None)
             self._replace_dimension(dim_tracks, "warehouse", "dim_tracks")

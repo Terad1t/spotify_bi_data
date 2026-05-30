@@ -6,14 +6,20 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
+import logging
+import time
 
 import pandas as pd
 import spotipy
 from spotipy.oauth2 import SpotifyOAuth
+import requests
 
 from app.config.settings import Settings
 from app.utils.io import load_json, save_csv, save_json
 from app.utils.retry import api_retry
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -34,6 +40,7 @@ class SpotifyExtractor:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.client = self._build_client()
+        self._spotify_rate_limit_exhausted = False
 
     def _build_client(self) -> spotipy.Spotify:
         """Build an authenticated Spotify client."""
@@ -68,10 +75,70 @@ class SpotifyExtractor:
         for index in range(0, len(values), size):
             yield values[index : index + size]
 
+    def _access_token(self) -> str:
+        """Return the current Spotify bearer token."""
+        return self.client.auth_manager.get_access_token(as_dict=False)
+
+    def _playlist_items_page(self, playlist_id: str, offset: int = 0, limit: int = 50) -> dict[str, Any]:
+        """Fetch one page of playlist items using the current Spotify Web API contract."""
+        url = f"https://api.spotify.com/v1/playlists/{playlist_id}/items"
+        return self._spotify_get(
+            url,
+            params={"limit": min(limit, 50), "offset": offset, "additional_types": "track,episode"},
+        )
+
+    def _spotify_get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Fetch a Spotify Web API resource with bearer auth."""
+        url = path if path.startswith("http") else f"https://api.spotify.com/v1/{path.lstrip('/')}"
+        params = params or {}
+        max_attempts = max(1, self.settings.max_retries)
+        wait_seconds = max(1, self.settings.retry_wait_seconds)
+        max_retry_delay_seconds = 60
+
+        if self._spotify_rate_limit_exhausted:
+            logger.warning("Skipping %s because Spotify rate limit was exhausted earlier in this run.", url)
+            return None
+
+        for attempt in range(1, max_attempts + 1):
+            response = requests.get(
+                url,
+                headers={"Authorization": f"Bearer {self._access_token()}"},
+                params=params,
+                timeout=30,
+            )
+            if response.status_code != 429:
+                response.raise_for_status()
+                return response.json()
+
+            retry_after = response.headers.get("Retry-After")
+            sleep_seconds = int(retry_after) if retry_after and retry_after.isdigit() else wait_seconds * attempt
+            sleep_seconds = min(sleep_seconds, max_retry_delay_seconds)
+            logger.warning(
+                "Spotify rate limit hit for %s (attempt %s/%s); skipping after %ss.",
+                url,
+                attempt,
+                max_attempts,
+                sleep_seconds,
+            )
+            self._spotify_rate_limit_exhausted = True
+            logger.warning("Skipping %s after exhausting Spotify rate-limit retries.", url)
+            return None
+
+        raise RuntimeError(f"Spotify request unexpectedly exhausted retries for {url}")
+
     def collect_playlists(self) -> list[dict[str, Any]]:
         """Collect the authenticated user's playlists."""
         playlists: list[dict[str, Any]] = []
-        page = self._request("current_user_playlists", limit=self.settings.page_size)
+
+        current_user = self._request("current_user")
+        logger.warning(
+            "Authenticated Spotify user: %s (%s)",
+            current_user.get("id"),
+            current_user.get("display_name"),
+        )
+
+        page = self._request("current_user_playlists", limit=min(self.settings.page_size, 50))
+        logger.warning("Playlists returned by API: %s", page.get("total"))
         for item in self._paginate(page):
             playlists.append(
                 {
@@ -91,9 +158,18 @@ class SpotifyExtractor:
         tracks: list[dict[str, Any]] = []
         for playlist in playlists:
             playlist_id = playlist["playlist_id"]
-            page = self._request("playlist_items", playlist_id, limit=self.settings.page_size)
+            try:
+                page = self._playlist_items_page(playlist_id, limit=self.settings.page_size)
+            except requests.HTTPError as exc:
+                status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                if status_code in {403, 404}:
+                    logger.warning("Skipping playlist %s due to Spotify access error (%s).", playlist_id, status_code)
+                    continue
+                raise
+            if page is None:
+                continue
             for item in self._paginate(page):
-                track = item.get("track") or {}
+                track = item.get("item") or item.get("track") or {}
                 artists = track.get("artists") or []
                 album = track.get("album") or {}
                 tracks.append(
@@ -121,48 +197,56 @@ class SpotifyExtractor:
         """Collect unique artist details for the extracted tracks."""
         artist_ids = sorted({artist_id for row in tracks for artist_id in row.get("artist_ids", [])})
         artists: list[dict[str, Any]] = []
-        for chunk in self._chunk(artist_ids, self.settings.page_size):
-            if not chunk:
-                continue
-            response = self._request("artists", chunk)
-            for item in response.get("artists", []):
-                if not item:
+        for artist_id in artist_ids:
+            try:
+                item = self._spotify_get(f"artists/{artist_id}")
+            except requests.HTTPError as exc:
+                status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                if status_code in {403, 404}:
+                    logger.warning("Skipping artist %s due to Spotify access error (%s).", artist_id, status_code)
                     continue
-                artists.append(
-                    {
-                        "artist_id": item.get("id"),
-                        "artist_name": item.get("name"),
-                        "artist_popularity": item.get("popularity"),
-                        "artist_followers": (item.get("followers") or {}).get("total"),
-                        "genres": item.get("genres") or [],
-                        "artist_external_url": (item.get("external_urls") or {}).get("spotify"),
-                    }
-                )
+                raise
+            if not item:
+                continue
+            artists.append(
+                {
+                    "artist_id": item.get("id"),
+                    "artist_name": item.get("name"),
+                    "artist_popularity": item.get("popularity"),
+                    "artist_followers": (item.get("followers") or {}).get("total"),
+                    "genres": item.get("genres") or [],
+                    "artist_external_url": (item.get("external_urls") or {}).get("spotify"),
+                }
+            )
         return artists
 
     def collect_albums(self, tracks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Collect unique album details for the extracted tracks."""
         album_ids = sorted({row["album_id"] for row in tracks if row.get("album_id")})
         albums: list[dict[str, Any]] = []
-        for chunk in self._chunk(album_ids, self.settings.page_size):
-            if not chunk:
-                continue
-            response = self._request("albums", chunk)
-            for item in response.get("albums", []):
-                if not item:
+        for album_id in album_ids:
+            try:
+                item = self._spotify_get(f"albums/{album_id}")
+            except requests.HTTPError as exc:
+                status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                if status_code in {403, 404}:
+                    logger.warning("Skipping album %s due to Spotify access error (%s).", album_id, status_code)
                     continue
-                albums.append(
-                    {
-                        "album_id": item.get("id"),
-                        "album_name": item.get("name"),
-                        "album_type": item.get("album_type"),
-                        "album_release_date": item.get("release_date"),
-                        "album_total_tracks": item.get("total_tracks"),
-                        "album_label": item.get("label"),
-                        "album_popularity": item.get("popularity"),
-                        "album_external_url": (item.get("external_urls") or {}).get("spotify"),
-                    }
-                )
+                raise
+            if not item:
+                continue
+            albums.append(
+                {
+                    "album_id": item.get("id"),
+                    "album_name": item.get("name"),
+                    "album_type": item.get("album_type"),
+                    "album_release_date": item.get("release_date"),
+                    "album_total_tracks": item.get("total_tracks"),
+                    "album_label": item.get("label"),
+                    "album_popularity": item.get("popularity"),
+                    "album_external_url": (item.get("external_urls") or {}).get("spotify"),
+                }
+            )
         return albums
 
     def collect_audio_features(self, tracks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -170,7 +254,16 @@ class SpotifyExtractor:
         track_ids = [row["track_id"] for row in tracks if row.get("track_id")]
         audio_features: list[dict[str, Any]] = []
         for chunk in self._chunk(track_ids, self.settings.page_size):
-            response = self._request("audio_features", chunk)
+            try:
+                response = self._spotify_get("audio-features", params={"ids": ",".join(chunk)})
+            except requests.HTTPError as exc:
+                status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                if status_code in {403, 404}:
+                    logger.warning("Skipping audio features chunk due to Spotify access error (%s).", status_code)
+                    continue
+                raise
+            if not response:
+                continue
             for item in response.get("audio_features", []):
                 if not item:
                     continue
@@ -182,8 +275,13 @@ class SpotifyExtractor:
         playlists = self.collect_playlists()
         tracks = self.collect_tracks_from_playlists(playlists)
         artists = self.collect_artists(tracks)
-        albums = self.collect_albums(tracks)
-        audio_features = self.collect_audio_features(tracks)
+        if self._spotify_rate_limit_exhausted:
+            logger.warning("Spotify rate limit was exhausted; skipping remaining album and audio feature collection for this run.")
+            albums = []
+            audio_features = []
+        else:
+            albums = self.collect_albums(tracks)
+            audio_features = self.collect_audio_features(tracks)
         extracted_at = datetime.now(timezone.utc).isoformat()
         return SpotifyEntityBundle(
             playlists=playlists,

@@ -36,6 +36,17 @@ def coerce_nullable_strings(frame: pd.DataFrame) -> pd.DataFrame:
     return cleaned
 
 
+def coerce_numeric_columns(frame: pd.DataFrame, columns: list[str], *, integer: bool = False) -> pd.DataFrame:
+    """Coerce selected columns to numeric types, preserving missing values."""
+    cleaned = frame.copy()
+    for column in columns:
+        if column in cleaned.columns:
+            cleaned[column] = pd.to_numeric(cleaned[column], errors="coerce")
+            if integer:
+                cleaned[column] = cleaned[column].astype("Int64")
+    return cleaned
+
+
 def parse_datetime_columns(frame: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
     """Convert selected columns to datetime, tolerating bad values."""
     parsed = frame.copy()
@@ -61,6 +72,7 @@ def clean_tracks_frame(records: list[dict[str, Any]]) -> pd.DataFrame:
         return frame
     frame = standardize_columns(frame)
     frame = coerce_nullable_strings(frame)
+    frame = coerce_numeric_columns(frame, ["track_popularity", "track_duration_ms", "album_total_tracks"], integer=True)
     frame = parse_datetime_columns(frame, ["added_at", "album_release_date"])
     frame = frame.drop_duplicates(subset=[column for column in ["track_id", "playlist_id"] if column in frame.columns])
     return frame
